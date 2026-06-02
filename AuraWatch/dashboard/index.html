@@ -1,0 +1,1174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Aura-Watch — Browser & Thermal Governor</title>
+<!--
+  Aura-Watch dashboard (refactored display component)
+  ==================================================
+  Single-file HTML/CSS/JS dashboard. Reads a JSON snapshot produced by the
+  PowerShell collector and renders it. Designed for WebView2 but degrades
+  gracefully to any browser via an auto-detected demo data source, so the
+  display can be verified without the collector running.
+
+  DATA CONTRACT (snapshot.json) — see collector/collector.ps1
+  -----------------------------------------------------------
+  {
+    schemaVersion, timestamp (ISO-8601), collectorPid, collectorCycleMs,
+    host:   { name, os, admin },
+    cpu:    { usagePercent, tempC|null, tempSource|null, currentClockMhz,
+              maxClockMhz, throttling },
+    memory: { totalMB, availableMB, usedMB, usedPercent, commitCurrentMB,
+              commitLimitMB, chromeAggregateMB },
+    gpu:    null | { utilPercent, memUtilPercent, vramUsedMB, vramTotalMB,
+              vramPercent, tempC, powerDrawW, powerLimitW, smClockMhz,
+              smClockMaxMhz, throttling },
+    disk:   { queueLength, bytesPerSec, status },
+    processes: [ { pid, name, type, cpuPercent, ramMB, privateMB,
+              status, governed } ]
+  }
+
+  BRIDGE CONTRACT (window.auraBridge, injected by the C# WebView2 host)
+  --------------------------------------------------------------------
+    getSnapshot()        -> Promise<string json>   (or fetch snapshot.json)
+    getConfig()          -> Promise<string json>
+    saveConfig(json)     -> Promise<string>        ("OK" / error)
+    runAction(verb,pid)  -> Promise<string json>   ({ ok, message })
+    notify(title, body)  -> Promise<void>          (native toast fallback)
+  Any missing method is shimmed; the UI never assumes a method exists.
+-->
+<style>
+  :root {
+    --bg:           #14141f;
+    --bg-2:         #1a1a2e;
+    --panel:        #1f1f33;
+    --panel-2:      #262640;
+    --border:       #32324d;
+    --text:         #e6e6f0;
+    --text-dim:     #9a9ab0;
+    --text-faint:   #6c6c85;
+    --accent:       #6c8cff;
+    --green:        #00d26a;
+    --yellow:       #f5a623;
+    --orange:       #e67e22;
+    --red:          #e74c3c;
+    --mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+    --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+    --radius: 10px;
+    --row-yellow: rgba(245,166,35,0.13);
+    --row-orange: rgba(230,126,34,0.16);
+    --row-red:    rgba(231,76,60,0.18);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: linear-gradient(160deg, var(--bg) 0%, var(--bg-2) 100%);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    overflow: hidden;
+    -webkit-user-select: none; user-select: none;
+  }
+  button { font-family: inherit; color: inherit; cursor: pointer; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+
+  .app { display: flex; flex-direction: column; height: 100vh; }
+
+  /* ---------- System Health Bar ---------- */
+  .healthbar {
+    display: flex; align-items: stretch; gap: 1px;
+    background: var(--border);
+    border-bottom: 1px solid var(--border);
+    flex: 0 0 auto;
+  }
+  .hb-cell {
+    background: var(--bg-2);
+    padding: 8px 14px;
+    display: flex; flex-direction: column; gap: 3px;
+    min-width: 0;
+  }
+  .hb-cell.grow { flex: 1 1 auto; }
+  .hb-label {
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--text-faint); display: flex; align-items: center; gap: 6px;
+  }
+  .hb-value { font-family: var(--mono); font-size: 16px; font-weight: 600; line-height: 1.1; }
+  .hb-sub { font-size: 11px; color: var(--text-dim); font-family: var(--mono); }
+  .hb-meter { height: 4px; border-radius: 3px; background: var(--panel-2); overflow: hidden; margin-top: 2px; }
+  .hb-meter > span { display: block; height: 100%; background: var(--green); transition: width .4s ease, background .4s ease; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    font-family: var(--mono);
+  }
+  .badge .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .b-green  { color: var(--green);  background: rgba(0,210,106,0.12); }
+  .b-yellow { color: var(--yellow); background: rgba(245,166,35,0.12); }
+  .b-orange { color: var(--orange); background: rgba(230,126,34,0.12); }
+  .b-red    { color: var(--red);    background: rgba(231,76,60,0.14); }
+  .b-grey   { color: var(--text-dim); background: rgba(154,154,176,0.10); }
+  .sparkline { width: 100%; height: 22px; display: block; }
+
+  /* ---------- Toolbar ---------- */
+  .toolbar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 10px 14px; flex: 0 0 auto;
+    border-bottom: 1px solid var(--border);
+  }
+  .search {
+    flex: 1 1 auto; display: flex; align-items: center; gap: 8px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 8px 12px; min-width: 120px;
+  }
+  .search input {
+    flex: 1; background: transparent; border: none; outline: none;
+    color: var(--text); font-size: 14px; font-family: var(--sans);
+  }
+  .search .hint { font-size: 11px; color: var(--text-faint); font-family: var(--mono); }
+  .tbtn {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 8px 12px; font-size: 13px;
+    display: inline-flex; align-items: center; gap: 7px; white-space: nowrap;
+    transition: border-color .15s, background .15s;
+  }
+  .tbtn:hover { border-color: var(--accent); }
+  .tbtn.active { border-color: var(--accent); background: var(--panel-2); }
+
+  /* Governor toggle */
+  .gov {
+    display: inline-flex; align-items: center; gap: 9px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 6px 12px;
+  }
+  .gov.on { border-color: var(--yellow); box-shadow: 0 0 0 1px var(--yellow), 0 0 14px rgba(245,166,35,0.25); }
+  .switch { position: relative; width: 38px; height: 20px; flex: 0 0 auto; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0; background: var(--panel-2);
+    border-radius: 999px; transition: .2s; border: 1px solid var(--border);
+  }
+  .slider::before {
+    content: ""; position: absolute; width: 14px; height: 14px; left: 3px; top: 2px;
+    background: var(--text-dim); border-radius: 50%; transition: .2s;
+  }
+  .switch input:checked + .slider { background: rgba(245,166,35,0.25); border-color: var(--yellow); }
+  .switch input:checked + .slider::before { transform: translateX(18px); background: var(--yellow); }
+  .gov-label { font-size: 13px; display: flex; flex-direction: column; line-height: 1.1; }
+  .gov-count { font-size: 11px; color: var(--text-dim); font-family: var(--mono); }
+
+  /* ---------- Grid ---------- */
+  .grid-wrap { flex: 1 1 auto; overflow: auto; position: relative; }
+  table.grid { width: 100%; border-collapse: collapse; }
+  table.grid thead th {
+    position: sticky; top: 0; z-index: 2;
+    background: var(--panel); text-align: left;
+    padding: 9px 12px; font-size: 11px; text-transform: uppercase;
+    letter-spacing: 0.05em; color: var(--text-dim);
+    border-bottom: 1px solid var(--border); cursor: pointer; white-space: nowrap;
+    -webkit-user-select: none; user-select: none;
+  }
+  table.grid thead th.num { text-align: right; }
+  table.grid thead th .arrow { color: var(--accent); font-size: 10px; }
+  table.grid tbody td {
+    padding: 7px 12px; border-bottom: 1px solid rgba(50,50,77,0.5);
+    font-size: 13px; white-space: nowrap;
+  }
+  table.grid tbody td.mono, table.grid thead th.mono { font-family: var(--mono); }
+  table.grid tbody td.num { text-align: right; font-family: var(--mono); }
+  table.grid tbody tr:nth-child(even) { background: rgba(255,255,255,0.018); }
+  table.grid tbody tr.lvl-yellow { background: var(--row-yellow); }
+  table.grid tbody tr.lvl-orange { background: var(--row-orange); }
+  table.grid tbody tr.lvl-red    { background: var(--row-red); }
+  table.grid tbody tr.governed td:first-child { box-shadow: inset 3px 0 0 var(--yellow); }
+  table.grid tbody tr.suspended { opacity: 0.55; font-style: italic; }
+  .ptype {
+    font-size: 10px; font-family: var(--mono); padding: 1px 6px; border-radius: 4px;
+    background: var(--panel-2); color: var(--text-dim);
+  }
+  .ptype.Tab { color: #8fbcff; } .ptype.GPU { color: #c08fff; }
+  .ptype.Extension { color: #ffb38f; } .ptype.System { color: var(--text-faint); }
+  .actions { display: flex; gap: 4px; justify-content: flex-end; }
+  .iconbtn {
+    background: transparent; border: 1px solid transparent; border-radius: 6px;
+    padding: 2px 6px; font-size: 14px; line-height: 1; opacity: 0.75;
+    transition: opacity .12s, border-color .12s, background .12s;
+  }
+  .iconbtn:hover { opacity: 1; border-color: var(--border); background: var(--panel); }
+  .empty {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 8px; color: var(--text-faint);
+    pointer-events: none;
+  }
+  .empty .big { font-size: 40px; opacity: 0.5; }
+
+  /* ---------- Status footer ---------- */
+  .footer {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 16px;
+    padding: 6px 14px; border-top: 1px solid var(--border);
+    font-size: 11px; color: var(--text-dim); font-family: var(--mono);
+  }
+  .footer .spacer { flex: 1; }
+  .mode-pill { padding: 1px 8px; border-radius: 999px; font-weight: 600; }
+  .mode-live { color: var(--green); background: rgba(0,210,106,0.12); }
+  .mode-demo { color: var(--accent); background: rgba(108,140,255,0.14); }
+
+  /* ---------- Settings drawer ---------- */
+  .scrim {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.5);
+    opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 50;
+  }
+  .scrim.open { opacity: 1; pointer-events: auto; }
+  .drawer {
+    position: fixed; top: 0; right: 0; height: 100%; width: 420px; max-width: 92vw;
+    background: var(--bg-2); border-left: 1px solid var(--border);
+    transform: translateX(100%); transition: transform .22s ease; z-index: 51;
+    display: flex; flex-direction: column;
+  }
+  .drawer.open { transform: translateX(0); }
+  .drawer-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 16px 18px; border-bottom: 1px solid var(--border);
+  }
+  .drawer-head h2 { margin: 0; font-size: 16px; }
+  .drawer-body { flex: 1; overflow-y: auto; padding: 8px 18px 18px; }
+  .drawer-foot {
+    display: flex; gap: 10px; padding: 14px 18px; border-top: 1px solid var(--border);
+  }
+  .set-group { margin-top: 18px; }
+  .set-group h3 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em;
+    color: var(--text-faint); margin: 0 0 8px; padding-bottom: 6px;
+    border-bottom: 1px dashed var(--border);
+  }
+  .set-row {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 7px 0;
+  }
+  .set-row label { font-size: 13px; color: var(--text); flex: 1; }
+  .set-row .desc { display: block; font-size: 11px; color: var(--text-faint); margin-top: 2px; }
+  .set-row input[type=number] {
+    width: 92px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 8px; color: var(--text);
+    font-family: var(--mono); text-align: right; outline: none;
+  }
+  .set-row input[type=number]:focus { border-color: var(--accent); }
+  .set-row input.invalid { border-color: var(--red); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono);
+    font-size: 12px; background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 999px; padding: 3px 6px 3px 10px;
+  }
+  .chip button { background: none; border: none; color: var(--text-dim); font-size: 14px; line-height: 1; padding: 0 2px; }
+  .chip button:hover { color: var(--red); }
+  .wl-add { display: flex; gap: 8px; margin-top: 8px; }
+  .wl-add input {
+    flex: 1; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px 10px; color: var(--text);
+    font-family: var(--mono); outline: none;
+  }
+  .btn {
+    border: 1px solid var(--border); background: var(--panel); border-radius: 8px;
+    padding: 9px 16px; font-size: 13px; font-weight: 600;
+  }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #0c0c18; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.ghost:hover { border-color: var(--accent); }
+  .iconclose { background: none; border: none; font-size: 20px; color: var(--text-dim); line-height: 1; }
+  .iconclose:hover { color: var(--text); }
+  .save-state { font-size: 11px; color: var(--text-faint); align-self: center; margin-right: auto; font-family: var(--mono); }
+
+  /* ---------- Toasts ---------- */
+  .toasts {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    display: flex; flex-direction: column-reverse; gap: 8px; z-index: 60; align-items: center;
+  }
+  .toast {
+    background: var(--panel); border: 1px solid var(--border);
+    border-left: 3px solid var(--accent); border-radius: 8px;
+    padding: 10px 14px; font-size: 13px; min-width: 240px; max-width: 440px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.4); display: flex; align-items: center; gap: 10px;
+    animation: toastIn .18s ease;
+  }
+  .toast.warn { border-left-color: var(--yellow); }
+  .toast.error { border-left-color: var(--red); }
+  .toast.ok { border-left-color: var(--green); }
+  .toast .undo { margin-left: auto; color: var(--accent); font-weight: 600; cursor: pointer; }
+  @keyframes toastIn { from { opacity: 0; transform: translateY(8px); } }
+
+  .stale-banner {
+    background: rgba(245,166,35,0.14); color: var(--yellow);
+    text-align: center; padding: 5px; font-size: 12px; font-family: var(--mono);
+    border-bottom: 1px solid var(--border); display: none;
+  }
+  .stale-banner.show { display: block; }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- Stale data banner -->
+  <div class="stale-banner" id="staleBanner"></div>
+
+  <!-- ===== System Health Bar ===== -->
+  <div class="healthbar" id="healthbar">
+    <div class="hb-cell" id="hbCpu">
+      <div class="hb-label">CPU <span id="hbCpuThrottle"></span></div>
+      <div class="hb-value" id="hbCpuVal">—</div>
+      <canvas class="sparkline" id="cpuSpark" width="120" height="22"></canvas>
+    </div>
+    <div class="hb-cell" id="hbRam">
+      <div class="hb-label">Memory</div>
+      <div class="hb-value" id="hbRamVal">—</div>
+      <div class="hb-sub" id="hbRamSub">&nbsp;</div>
+      <div class="hb-meter"><span id="hbRamMeter" style="width:0%"></span></div>
+    </div>
+    <div class="hb-cell" id="hbGpu">
+      <div class="hb-label">GPU <span id="hbGpuThrottle"></span></div>
+      <div class="hb-value" id="hbGpuVal">—</div>
+      <div class="hb-sub" id="hbGpuSub">&nbsp;</div>
+      <div class="hb-meter"><span id="hbGpuMeter" style="width:0%"></span></div>
+    </div>
+    <div class="hb-cell" id="hbTemp">
+      <div class="hb-label">CPU Temp</div>
+      <div class="hb-value" id="hbTempVal">—</div>
+      <div class="hb-sub" id="hbTempSub">&nbsp;</div>
+    </div>
+    <div class="hb-cell" id="hbDisk">
+      <div class="hb-label">Disk</div>
+      <div class="hb-value"><span class="badge b-grey" id="hbDiskBadge"><span class="dot"></span>—</span></div>
+      <div class="hb-sub" id="hbDiskSub">&nbsp;</div>
+    </div>
+    <div class="hb-cell" id="hbCollector">
+      <div class="hb-label">Collector</div>
+      <div class="hb-value"><span class="badge b-grey" id="hbCollBadge"><span class="dot"></span>—</span></div>
+      <div class="hb-sub" id="hbCollSub">&nbsp;</div>
+    </div>
+  </div>
+
+  <!-- ===== Toolbar ===== -->
+  <div class="toolbar">
+    <div class="search">
+      <span>🔎</span>
+      <input id="search" type="text" placeholder="Filter by name, PID, or type…" autocomplete="off" />
+      <span class="hint" id="searchHint"></span>
+    </div>
+    <div class="gov" id="govWrap">
+      <label class="switch"><input type="checkbox" id="govToggle" /><span class="slider"></span></label>
+      <div class="gov-label">Governor<span class="gov-count" id="govCount">off</span></div>
+    </div>
+    <button class="tbtn" id="viewToggle" title="Toggle scoped / all processes">
+      <span id="viewIcon">🎯</span><span id="viewLabel">Scoped</span>
+    </button>
+    <button class="tbtn" id="settingsBtn" title="Settings (S)">⚙️ Settings</button>
+  </div>
+
+  <!-- ===== Resource Grid ===== -->
+  <div class="grid-wrap">
+    <table class="grid" id="grid">
+      <thead>
+        <tr id="headRow"><!-- built by JS --></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div class="empty" id="emptyState" style="display:none">
+      <div class="big">🫧</div>
+      <div id="emptyMsg">Waiting for collector…</div>
+    </div>
+  </div>
+
+  <!-- ===== Footer ===== -->
+  <div class="footer">
+    <span class="mode-pill" id="modePill">—</span>
+    <span id="procStat">0 processes</span>
+    <span id="hostStat"></span>
+    <span class="spacer"></span>
+    <span id="cycleStat"></span>
+    <span id="ageStat"></span>
+  </div>
+</div>
+
+<!-- ===== Settings drawer ===== -->
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <h2>⚙️ Settings</h2>
+    <button class="iconclose" id="closeSettings" title="Close (Esc)">✕</button>
+  </div>
+  <div class="drawer-body" id="settingsBody"><!-- built by JS --></div>
+  <div class="drawer-foot">
+    <span class="save-state" id="saveState"></span>
+    <button class="btn ghost" id="resetDefaults">Reset defaults</button>
+    <button class="btn primary" id="saveSettings">Save</button>
+  </div>
+</aside>
+
+<div class="toasts" id="toasts"></div>
+
+<script>
+"use strict";
+/* ============================================================================
+ *  Aura-Watch dashboard logic
+ *  Organised into: CONFIG · DATA SOURCE · STATE · RENDER · INTERACT · BOOT
+ * ==========================================================================*/
+
+/* ---------- CONFIG: defaults + schema (single source of truth) ---------- */
+const CONFIG_DEFAULTS = Object.freeze({
+  pollingIntervalMs:    3000,
+  cpuYellow:            10,
+  cpuRed:               25,
+  ramYellowMB:          500,
+  ramRedMB:             1024,
+  governorCpuTrigger:   15,
+  governorMemTriggerMB: 2048,
+  governorMemEnabled:   false,
+  thermalWarnC:         85,
+  gpuThermalC:          83,
+  gpuVramWarnPercent:   85,
+  gpuUtilYellow:        80,
+  gpuUtilRed:           95,
+  diskBusyQueue:        4,
+  defaultView:          "scoped",   // "scoped" | "all"
+  governorWhitelist:    [],
+  governorEnabled:      false,
+  notificationsEnabled: true,
+});
+
+// Settings panel layout: each field declares min/max/step for validation.
+const SETTINGS_SCHEMA = [
+  { group: "Polling", fields: [
+    { key: "pollingIntervalMs", label: "Polling interval (ms)", min: 2000, max: 60000, step: 500,
+      desc: "How often the display reads the snapshot. Minimum 2000ms." },
+  ]},
+  { group: "Process thresholds (row colours)", fields: [
+    { key: "cpuYellow",  label: "CPU yellow (%)", min: 1, max: 100, step: 1 },
+    { key: "cpuRed",     label: "CPU red (%)",    min: 1, max: 100, step: 1 },
+    { key: "ramYellowMB",label: "RAM yellow (MB)",min: 50, max: 64000, step: 50 },
+    { key: "ramRedMB",   label: "RAM red (MB)",   min: 50, max: 64000, step: 50 },
+  ]},
+  { group: "Governor (auto-throttle)", fields: [
+    { key: "governorCpuTrigger",   label: "CPU trigger (%)", min: 1, max: 100, step: 1,
+      desc: "Processes above this get BelowNormal priority when the governor is on." },
+    { key: "governorMemEnabled",   label: "Enable memory trigger", type: "bool" },
+    { key: "governorMemTriggerMB", label: "Memory trigger (MB)", min: 256, max: 64000, step: 256 },
+  ]},
+  { group: "Thermal & GPU", fields: [
+    { key: "thermalWarnC",       label: "CPU thermal warning (°C)", min: 40, max: 110, step: 1 },
+    { key: "gpuThermalC",        label: "GPU thermal warning (°C)", min: 40, max: 110, step: 1 },
+    { key: "gpuVramWarnPercent", label: "VRAM warning (% of total)", min: 50, max: 99, step: 1 },
+    { key: "gpuUtilYellow",      label: "GPU util yellow (%)", min: 1, max: 100, step: 1 },
+    { key: "gpuUtilRed",         label: "GPU util red (%)",    min: 1, max: 100, step: 1 },
+  ]},
+  { group: "Disk", fields: [
+    { key: "diskBusyQueue", label: "Disk busy queue length", min: 1, max: 64, step: 1 },
+  ]},
+  { group: "Notifications", fields: [
+    { key: "notificationsEnabled", label: "Enable notifications", type: "bool" },
+  ]},
+];
+
+const CONFIG_KEY = "aurawatch.config";
+
+function sanitizeConfig(raw) {
+  const c = Object.assign({}, CONFIG_DEFAULTS, raw || {});
+  // Coerce + clamp every known field against its schema bounds.
+  for (const grp of SETTINGS_SCHEMA) for (const f of grp.fields) {
+    if (f.type === "bool") { c[f.key] = !!c[f.key]; continue; }
+    let v = Number(c[f.key]);
+    if (!Number.isFinite(v)) v = CONFIG_DEFAULTS[f.key];
+    if (f.min != null) v = Math.max(f.min, v);
+    if (f.max != null) v = Math.min(f.max, v);
+    c[f.key] = v;
+  }
+  if (!Array.isArray(c.governorWhitelist)) c.governorWhitelist = [];
+  c.governorWhitelist = c.governorWhitelist.map(s => String(s).trim().toLowerCase()).filter(Boolean);
+  if (c.defaultView !== "all") c.defaultView = "scoped";
+  return c;
+}
+
+/* ---------- DATA SOURCE: live bridge with demo fallback ---------- */
+const Bridge = (() => {
+  const host = window.auraBridge || (window.chrome && window.chrome.webview &&
+               window.chrome.webview.hostObjects && window.chrome.webview.hostObjects.sync &&
+               window.chrome.webview.hostObjects.sync.auraBridge) || null;
+  const hasHost = !!host;
+
+  async function tryFetch(path) {
+    try {
+      const r = await fetch(path + "?t=" + Date.now(), { cache: "no-store" });
+      if (!r.ok) return null;
+      return await r.text();
+    } catch { return null; }
+  }
+
+  return {
+    mode: hasHost ? "live" : "demo",
+    hasHost,
+    async getSnapshot() {
+      if (hasHost && host.getSnapshot) { try { return JSON.parse(await host.getSnapshot()); } catch {} }
+      const t = await tryFetch("snapshot.json");
+      if (t) { try { return JSON.parse(t); } catch {} }
+      this.mode = "demo";
+      return Demo.snapshot();
+    },
+    async getConfig() {
+      if (hasHost && host.getConfig) { try { return JSON.parse(await host.getConfig()); } catch {} }
+      const t = await tryFetch("config.json");
+      if (t) { try { return JSON.parse(t); } catch {} }
+      try { const ls = localStorage.getItem(CONFIG_KEY); if (ls) return JSON.parse(ls); } catch {}
+      return {};
+    },
+    async saveConfig(cfg) {
+      try { localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg)); } catch {}
+      if (hasHost && host.saveConfig) { try { return await host.saveConfig(JSON.stringify(cfg)); } catch (e) { return "error: " + e; } }
+      return this.mode === "live" ? "OK" : "saved-locally";
+    },
+    async runAction(verb, pid) {
+      if (hasHost && host.runAction) {
+        try { return JSON.parse(await host.runAction(verb, String(pid))); }
+        catch (e) { return { ok: false, message: String(e) }; }
+      }
+      return Demo.action(verb, pid);   // simulate in demo mode
+    },
+    notify(title, body) {
+      if (hasHost && host.notify) { try { host.notify(title, body); return; } catch {} }
+      if ("Notification" in window && Notification.permission === "granted") {
+        try { new Notification(title, { body }); } catch {}
+      }
+    },
+  };
+})();
+
+/* ---------- DEMO data generator (so the display is fully verifiable) ---------- */
+const Demo = (() => {
+  const total = 32768, vtotal = 8192;
+  let procs = null, t0 = Date.now();
+
+  function seed() {
+    const defs = [
+      ["chrome", "Browser Main"], ["chrome", "Tab"], ["chrome", "Tab"], ["chrome", "Tab"],
+      ["chrome", "GPU"], ["chrome", "Extension"], ["chrome", "Tab"], ["msedge", "Browser Main"],
+      ["msedge", "Tab"], ["ollama", "Other"], ["Code", "Other"], ["explorer", "System"],
+      ["dwm", "System"], ["MsMpEng", "System"], ["SearchIndexer", "System"], ["pwsh", "Other"],
+    ];
+    let pid = 1000;
+    procs = defs.map(([n, ty]) => ({
+      pid: pid += (3 + Math.floor(Math.random() * 40)), name: n, type: ty,
+      cpu: Math.random() * (ty === "System" ? 4 : 12), ram: 80 + Math.random() * 900,
+      status: "Running", governed: false,
+      // hidden per-process drift params
+      _c: Math.random() * 0.5, _r: Math.random() * 0.5,
+    }));
+  }
+
+  function step() {
+    if (!procs) seed();
+    const beat = Math.sin((Date.now() - t0) / 9000);
+    for (const p of procs) {
+      if (p.status === "Suspended") { p.cpu = 0; continue; }
+      const spike = Math.random() < 0.04 ? Math.random() * 35 : 0;
+      p.cpu = Math.max(0, Math.min(100,
+        p.cpu * 0.7 + (2 + p._c * 10 + spike + (p.name === "ollama" ? 18 + beat * 10 : 0)) * 0.4));
+      p.ram = Math.max(40, p.ram + (Math.random() - 0.45) * 60 + (p.name === "chrome" ? 8 : 0));
+    }
+  }
+
+  function build() {
+    step();
+    const usedMB = procs.reduce((s, p) => s + p.ram, 0) + 6000;
+    const cpuTotal = Math.min(100, procs.reduce((s, p) => s + p.cpu, 0) / 4);
+    const beat = Math.sin((Date.now() - t0) / 11000);
+    const vramUsed = Math.round(4200 + beat * 2600 + Math.random() * 200);
+    const gpuUtil = Math.round(Math.max(0, 35 + beat * 45 + Math.random() * 10));
+    const maxClk = 3900, curClk = cpuTotal > 70 ? 3500 : 3900;
+    return {
+      schemaVersion: 1,
+      timestamp: new Date().toISOString(),
+      collectorPid: 9999,
+      collectorCycleMs: 180 + Math.round(Math.random() * 120),
+      host: { name: "DEMO-WORKSTATION", os: "Windows 11 (demo)", admin: true },
+      cpu: {
+        usagePercent: +cpuTotal.toFixed(1),
+        tempC: +(52 + cpuTotal * 0.35 + beat * 4).toFixed(1),
+        tempSource: "MsAcpi", currentClockMhz: curClk, maxClockMhz: maxClk,
+        throttling: curClk < maxClk && (52 + cpuTotal * 0.35) > 80,
+      },
+      memory: {
+        totalMB: total, usedMB: Math.round(usedMB),
+        availableMB: Math.round(total - usedMB),
+        usedPercent: +(usedMB / total * 100).toFixed(1),
+        commitCurrentMB: Math.round(usedMB * 1.2), commitLimitMB: total * 2,
+        chromeAggregateMB: Math.round(procs.filter(p => p.name === "chrome").reduce((s, p) => s + p.ram, 0)),
+      },
+      gpu: {
+        utilPercent: gpuUtil, memUtilPercent: Math.round(vramUsed / vtotal * 100),
+        vramUsedMB: vramUsed, vramTotalMB: vtotal,
+        vramPercent: +(vramUsed / vtotal * 100).toFixed(1),
+        tempC: Math.round(60 + gpuUtil * 0.22), powerDrawW: Math.round(120 + gpuUtil * 1.0),
+        powerLimitW: 220, smClockMhz: gpuUtil > 80 ? 1700 : 1900, smClockMaxMhz: 1900,
+        throttling: gpuUtil > 80,
+      },
+      disk: (() => {
+        const q = Math.max(0, beat * 3 + Math.random() * 3);
+        const st = q > 8 ? "Thrashing" : q > 4 ? "Busy" : q > 1 ? "Active" : "Idle";
+        return { queueLength: +q.toFixed(1), bytesPerSec: Math.round(q * 12e6), status: st };
+      })(),
+      processes: procs.map(p => ({
+        pid: p.pid, name: p.name, type: p.type,
+        cpuPercent: +p.cpu.toFixed(1), ramMB: Math.round(p.ram),
+        privateMB: Math.round(p.ram * 1.1), status: p.status, governed: p.governed,
+      })),
+    };
+  }
+
+  return {
+    snapshot: build,
+    action(verb, pid) {
+      const p = procs && procs.find(x => x.pid === Number(pid));
+      if (!p) return { ok: false, message: "Process " + pid + " already exited." };
+      if (verb === "kill")    { procs = procs.filter(x => x.pid !== p.pid); return { ok: true, message: "Killed " + p.name }; }
+      if (verb === "suspend") { p.status = "Suspended"; return { ok: true, message: "Suspended " + p.name }; }
+      if (verb === "resume")  { p.status = "Running";   return { ok: true, message: "Resumed " + p.name }; }
+      if (verb === "lower")   { p.governed = true;      return { ok: true, message: "Lowered priority of " + p.name }; }
+      if (verb === "restore") { p.governed = false;     return { ok: true, message: "Restored priority of " + p.name }; }
+      return { ok: false, message: "Unknown action " + verb };
+    },
+  };
+})();
+
+/* ---------- STATE ---------- */
+const State = {
+  config: sanitizeConfig({}),
+  snapshot: null,
+  lastGoodTs: 0,
+  search: "",
+  showAll: false,
+  sortKey: "cpuPercent",
+  sortDir: -1,            // -1 desc, 1 asc
+  cpuHistory: [],         // for sparkline (last ~60s)
+  notifyTimes: {},        // rate-limit per trigger type
+  pollTimer: null,
+  undo: null,             // { pid, name, timer }
+};
+
+const SYSTEM_CRITICAL = new Set([
+  "csrss","services","svchost","dwm","lsass","smss","wininit","system","registry","fontdrvhost",
+]);
+const BROWSERS = new Set(["chrome","msedge","firefox","brave","opera"]);
+
+/* ---------- small helpers ---------- */
+const $  = (id) => document.getElementById(id);
+const fmtMB = (mb) => mb >= 1024 ? (mb/1024).toFixed(2) + " GB" : Math.round(mb) + " MB";
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+function colorForPct(p, yellow, red) {
+  if (p >= red) return "var(--red)";
+  if (p >= (yellow+red)/2) return "var(--orange)";
+  if (p >= yellow) return "var(--yellow)";
+  return "var(--green)";
+}
+function escapeHtml(s){ return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+
+/* ---------- RENDER: health bar ---------- */
+function renderHealth(s) {
+  const c = State.config;
+
+  // CPU
+  const cpu = s.cpu || {};
+  $("hbCpuVal").textContent = (cpu.usagePercent != null ? cpu.usagePercent.toFixed(0) : "—") + "%";
+  $("hbCpuThrottle").innerHTML = cpu.throttling
+    ? '<span class="badge b-red"><span class="dot"></span>THROTTLE</span>' : "";
+  drawSparkline();
+
+  // Memory
+  const m = s.memory || {};
+  if (m.totalMB) {
+    $("hbRamVal").textContent = (m.usedPercent != null ? m.usedPercent.toFixed(0) : "—") + "%";
+    $("hbRamSub").textContent = fmtMB(m.usedMB) + " / " + fmtMB(m.totalMB) +
+      (m.chromeAggregateMB ? "  · chrome " + fmtMB(m.chromeAggregateMB) : "");
+    const meter = $("hbRamMeter");
+    meter.style.width = clamp(m.usedPercent||0,0,100) + "%";
+    meter.style.background = colorForPct(m.usedPercent||0, 70, 90);
+  } else { $("hbRamVal").textContent = "—"; $("hbRamSub").textContent = ""; }
+
+  // GPU (hide entirely if absent)
+  const gpuCell = $("hbGpu");
+  if (s.gpu) {
+    gpuCell.style.display = "";
+    const g = s.gpu;
+    $("hbGpuVal").textContent = (g.utilPercent != null ? g.utilPercent : "—") + "%";
+    $("hbGpuSub").textContent = fmtMB(g.vramUsedMB) + " / " + fmtMB(g.vramTotalMB) +
+      "  · " + (g.tempC != null ? g.tempC + "°C" : "—");
+    const meter = $("hbGpuMeter");
+    meter.style.width = clamp(g.vramPercent||0,0,100) + "%";
+    const vramHot = (g.vramPercent||0) >= c.gpuVramWarnPercent;
+    meter.style.background = vramHot ? "var(--red)" : colorForPct(g.utilPercent||0, c.gpuUtilYellow, c.gpuUtilRed);
+    $("hbGpuThrottle").innerHTML = g.throttling
+      ? '<span class="badge b-red"><span class="dot"></span>THROTTLE</span>'
+      : (vramHot ? '<span class="badge b-orange"><span class="dot"></span>VRAM</span>' : "");
+  } else {
+    gpuCell.style.display = "none";
+  }
+
+  // CPU temp
+  if (cpu.tempC != null) {
+    $("hbTempVal").textContent = cpu.tempC.toFixed(0) + "°C";
+    $("hbTempVal").style.color = cpu.tempC >= c.thermalWarnC ? "var(--red)" : "var(--text)";
+    $("hbTempSub").textContent = cpu.currentClockMhz
+      ? (cpu.currentClockMhz/1000).toFixed(1) + " / " + (cpu.maxClockMhz/1000).toFixed(1) + " GHz" : "";
+  } else {
+    $("hbTempVal").textContent = "N/A";
+    $("hbTempVal").style.color = "var(--text-faint)";
+    $("hbTempSub").textContent = "no sensor";
+  }
+
+  // Disk
+  const d = s.disk || {};
+  const diskCls = { Idle:"b-grey", Active:"b-green", Busy:"b-yellow", Thrashing:"b-red" }[d.status] || "b-grey";
+  const badge = $("hbDiskBadge");
+  badge.className = "badge " + diskCls;
+  badge.innerHTML = '<span class="dot"></span>' + (d.status || "—");
+  $("hbDiskSub").textContent = d.queueLength != null ? "queue " + d.queueLength : "";
+}
+
+/* ---------- RENDER: collector status + footer ---------- */
+function renderStatus(s, ageMs) {
+  const stale = ageMs > 10000, dead = ageMs > 30000;
+  const badge = $("hbCollBadge");
+  badge.className = "badge " + (dead ? "b-red" : stale ? "b-yellow" : "b-green");
+  badge.innerHTML = '<span class="dot"></span>' + (dead ? "DEAD" : stale ? "STALE" : "Live");
+  $("hbCollSub").textContent = "age " + (ageMs/1000).toFixed(1) + "s";
+
+  const banner = $("staleBanner");
+  if (dead)      { banner.className = "stale-banner show"; banner.textContent = "⚠ Collector not responding (" + (ageMs/1000|0) + "s) — showing last known data"; }
+  else if (stale){ banner.className = "stale-banner show"; banner.textContent = "Data is " + (ageMs/1000).toFixed(0) + "s old"; }
+  else           { banner.className = "stale-banner"; }
+
+  $("procStat").textContent = (s.processes ? s.processes.length : 0) + " processes";
+  $("hostStat").textContent = s.host ? (s.host.name + " · " + (s.host.admin ? "admin" : "limited")) : "";
+  $("cycleStat").textContent = s.collectorCycleMs != null ? "collect " + s.collectorCycleMs + "ms" : "";
+  $("ageStat").textContent = "age " + (ageMs/1000).toFixed(1) + "s";
+
+  const pill = $("modePill");
+  pill.textContent = Bridge.mode === "live" ? "● LIVE" : "● DEMO DATA";
+  pill.className = "mode-pill " + (Bridge.mode === "live" ? "mode-live" : "mode-demo");
+}
+
+/* ---------- RENDER: process grid ---------- */
+const COLUMNS = [
+  { key: "name",       label: "Process",  mono: false, num: false },
+  { key: "pid",        label: "PID",      mono: true,  num: true  },
+  { key: "type",       label: "Type",     mono: false, num: false },
+  { key: "cpuPercent", label: "CPU %",    mono: true,  num: true  },
+  { key: "ramMB",      label: "RAM",      mono: true,  num: true  },
+  { key: "status",     label: "Status",   mono: false, num: false },
+  { key: "_actions",   label: "Actions",  mono: false, num: true  },
+];
+
+function buildHead() {
+  const tr = $("headRow");
+  tr.innerHTML = COLUMNS.map(col => {
+    const arrow = State.sortKey === col.key ? ` <span class="arrow">${State.sortDir < 0 ? "▼" : "▲"}</span>` : "";
+    const cls = (col.num ? "num " : "") + (col.mono ? "mono" : "");
+    const sortable = col.key !== "_actions";
+    return `<th class="${cls}" ${sortable ? `data-sort="${col.key}"` : ""}>${col.label}${arrow}</th>`;
+  }).join("");
+  tr.querySelectorAll("[data-sort]").forEach(th => {
+    th.addEventListener("click", () => {
+      const k = th.dataset.sort;
+      if (State.sortKey === k) State.sortDir *= -1;
+      else { State.sortKey = k; State.sortDir = (k === "name" || k === "type" || k === "status") ? 1 : -1; }
+      buildHead(); renderGrid();
+    });
+  });
+}
+
+function isScopedVisible(p) {
+  if (BROWSERS.has(p.name.toLowerCase())) return true;
+  const c = State.config;
+  return p.cpuPercent >= c.cpuYellow || p.ramMB >= c.ramYellowMB;
+}
+
+function rowLevel(p) {
+  const c = State.config;
+  if (p.cpuPercent >= c.cpuRed || p.ramMB >= c.ramRedMB) return "red";
+  const cpuMid = (c.cpuYellow + c.cpuRed)/2, ramMid = (c.ramYellowMB + c.ramRedMB)/2;
+  if (p.cpuPercent >= cpuMid || p.ramMB >= ramMid) return "orange";
+  if (p.cpuPercent >= c.cpuYellow || p.ramMB >= c.ramYellowMB) return "yellow";
+  return "";
+}
+
+function visibleProcesses() {
+  const s = State.snapshot;
+  if (!s || !s.processes) return [];
+  let list = s.processes.slice();
+  if (!State.showAll) list = list.filter(isScopedVisible);
+  const q = State.search.trim().toLowerCase();
+  if (q) list = list.filter(p =>
+    p.name.toLowerCase().includes(q) || String(p.pid).includes(q) || p.type.toLowerCase().includes(q));
+  const k = State.sortKey, dir = State.sortDir;
+  list.sort((a,b) => {
+    let av = a[k], bv = b[k];
+    if (typeof av === "string") { av = av.toLowerCase(); bv = String(bv).toLowerCase(); }
+    return av < bv ? -1*dir : av > bv ? 1*dir : 0;
+  });
+  return list;
+}
+
+function renderGrid() {
+  const list = visibleProcesses();
+  const rows = $("rows");
+  const empty = $("emptyState");
+
+  if (!State.snapshot) { rows.innerHTML = ""; empty.style.display = "flex"; $("emptyMsg").textContent = "Waiting for collector…"; return; }
+  if (list.length === 0) {
+    rows.innerHTML = ""; empty.style.display = "flex";
+    $("emptyMsg").textContent = State.search ? "No processes match “" + State.search + "”" : "No processes above thresholds";
+    return;
+  }
+  empty.style.display = "none";
+
+  const c = State.config;
+  rows.innerHTML = list.map(p => {
+    const lvl = rowLevel(p);
+    const cls = [ lvl ? "lvl-"+lvl : "", p.governed ? "governed" : "",
+                  p.status === "Suspended" ? "suspended" : "" ].filter(Boolean).join(" ");
+    const cpuCol = colorForPct(p.cpuPercent, c.cpuYellow, c.cpuRed);
+    const suspended = p.status === "Suspended";
+    const actions = `
+      <div class="actions">
+        ${suspended
+          ? `<button class="iconbtn" title="Resume" data-act="resume" data-pid="${p.pid}">▶️</button>`
+          : `<button class="iconbtn" title="Suspend" data-act="suspend" data-pid="${p.pid}">⏸️</button>`}
+        <button class="iconbtn" title="${p.governed ? "Restore priority" : "Lower priority"}" data-act="${p.governed ? "restore" : "lower"}" data-pid="${p.pid}">❄️</button>
+        <button class="iconbtn" title="Kill" data-act="kill" data-pid="${p.pid}">🔥</button>
+      </div>`;
+    return `<tr class="${cls}">
+      <td>${escapeHtml(p.name)}${p.governed ? ' <span class="ptype" style="color:var(--yellow)">gov</span>' : ''}</td>
+      <td class="num">${p.pid}</td>
+      <td><span class="ptype ${escapeHtml(p.type.split(" ")[0])}">${escapeHtml(p.type)}</span></td>
+      <td class="num" style="color:${cpuCol}">${p.cpuPercent.toFixed(1)}</td>
+      <td class="num">${fmtMB(p.ramMB)}</td>
+      <td>${suspended ? "⏸ Suspended" : "Running"}</td>
+      <td>${actions}</td>
+    </tr>`;
+  }).join("");
+
+  rows.querySelectorAll("[data-act]").forEach(btn => {
+    btn.addEventListener("click", () => doAction(btn.dataset.act, Number(btn.dataset.pid)));
+  });
+}
+
+/* ---------- RENDER: sparkline ---------- */
+function drawSparkline() {
+  const cv = $("cpuSpark");
+  const ctx = cv.getContext("2d");
+  const w = cv.width, h = cv.height, hist = State.cpuHistory;
+  ctx.clearRect(0,0,w,h);
+  if (hist.length < 2) return;
+  const n = hist.length, stepX = w/(n-1);
+  ctx.beginPath();
+  hist.forEach((v,i) => { const x=i*stepX, y=h-(clamp(v,0,100)/100)*h; i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
+  ctx.strokeStyle = "#6c8cff"; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.lineTo(w,h); ctx.lineTo(0,h); ctx.closePath();
+  ctx.fillStyle = "rgba(108,140,255,0.15)"; ctx.fill();
+}
+
+/* ---------- INTERACT: actions ---------- */
+async function doAction(verb, pid) {
+  const res = await Bridge.runAction(verb, pid);
+  if (!res || !res.ok) { toast((res && res.message) || "Action failed", "error"); refresh(); return; }
+
+  if (verb === "lower") {
+    // 30s undo buffer for priority changes
+    if (State.undo) clearTimeout(State.undo.timer);
+    State.undo = { pid, verb, timer: setTimeout(() => { State.undo = null; }, 30000) };
+    toast(res.message, "ok", { label: "Undo", fn: async () => {
+      await Bridge.runAction("restore", pid);
+      if (State.undo) { clearTimeout(State.undo.timer); State.undo = null; }
+      toast("Priority restored", "ok"); refresh();
+    }});
+  } else {
+    toast(res.message, verb === "kill" ? "warn" : "ok");
+  }
+  logEvent(verb.toUpperCase(), pid, res.message);
+  refresh();
+}
+
+/* ---------- INTERACT: governor ---------- */
+function runGovernor(s) {
+  if (!State.config.governorEnabled || !s.processes) return;
+  const c = State.config;
+  let count = 0;
+  for (const p of s.processes) {
+    const nm = p.name.toLowerCase();
+    if (SYSTEM_CRITICAL.has(nm) || c.governorWhitelist.includes(nm)) continue;
+    if (nm === "aurawatch" || p.pid === s.collectorPid) continue;
+    const overCpu = p.cpuPercent >= c.governorCpuTrigger;
+    const overMem = c.governorMemEnabled && p.ramMB >= c.governorMemTriggerMB;
+    if ((overCpu || overMem) && !p.governed) {
+      Bridge.runAction("lower", p.pid);
+      logEvent("GOVERNOR_ACTION", p.pid, p.name + " → BelowNormal");
+      count++;
+    }
+    if (p.governed) count++;
+  }
+  $("govCount").textContent = count ? count + " governed" : "watching";
+}
+
+/* ---------- INTERACT: notifications (rate-limited) ---------- */
+function maybeNotify(type, title, body) {
+  if (!State.config.notificationsEnabled) return;
+  const now = Date.now();
+  if (State.notifyTimes[type] && now - State.notifyTimes[type] < 60000) return;
+  State.notifyTimes[type] = now;
+  Bridge.notify(title, body);
+  toast(title + " — " + body, "warn");
+}
+
+function checkAlerts(s) {
+  const c = State.config;
+  if (s.cpu && s.cpu.throttling) maybeNotify("cpu_throttle", "CPU thermal throttling", (s.cpu.tempC||"?") + "°C");
+  if (s.gpu && s.gpu.throttling) maybeNotify("gpu_throttle", "GPU throttling", (s.gpu.tempC||"?") + "°C / " + (s.gpu.powerDrawW||"?") + "W");
+  if (s.gpu && s.gpu.vramPercent >= c.gpuVramWarnPercent) maybeNotify("vram", "VRAM pressure high", s.gpu.vramPercent.toFixed(0) + "% used");
+  if (s.memory && s.memory.usedPercent >= 90) maybeNotify("ram", "System RAM high", s.memory.usedPercent.toFixed(0) + "% used");
+  if (s.disk && s.disk.status === "Thrashing") maybeNotify("disk", "Disk thrashing", "queue " + s.disk.queueLength);
+}
+
+/* ---------- INTERACT: toasts ---------- */
+function toast(msg, kind, action) {
+  const el = document.createElement("div");
+  el.className = "toast " + (kind || "");
+  el.innerHTML = `<span>${escapeHtml(msg)}</span>`;
+  if (action) {
+    const a = document.createElement("span");
+    a.className = "undo"; a.textContent = action.label;
+    a.onclick = () => { action.fn(); el.remove(); };
+    el.appendChild(a);
+  }
+  $("toasts").appendChild(el);
+  setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .3s"; setTimeout(() => el.remove(), 300); },
+             action ? 8000 : 3500);
+}
+
+/* events log is best-effort; collector owns the durable log */
+function logEvent(type, pid, details) { /* surfaced via toast; collector persists to events.jsonl */ }
+
+/* ---------- SETTINGS panel ---------- */
+function buildSettings() {
+  const body = $("settingsBody");
+  body.innerHTML = SETTINGS_SCHEMA.map(grp => `
+    <div class="set-group">
+      <h3>${escapeHtml(grp.group)}</h3>
+      ${grp.fields.map(f => settingRow(f)).join("")}
+    </div>`).join("") + whitelistGroup();
+
+  body.querySelectorAll("input[data-key]").forEach(inp => {
+    inp.addEventListener("input", () => validateField(inp));
+  });
+  wireWhitelist();
+}
+
+function settingRow(f) {
+  const v = State.config[f.key];
+  if (f.type === "bool") {
+    return `<div class="set-row">
+      <label>${escapeHtml(f.label)}${f.desc ? `<span class="desc">${escapeHtml(f.desc)}</span>` : ""}</label>
+      <label class="switch"><input type="checkbox" data-key="${f.key}" data-type="bool" ${v ? "checked" : ""}><span class="slider"></span></label>
+    </div>`;
+  }
+  return `<div class="set-row">
+    <label>${escapeHtml(f.label)}${f.desc ? `<span class="desc">${escapeHtml(f.desc)}</span>` : ""}</label>
+    <input type="number" data-key="${f.key}" value="${v}" min="${f.min}" max="${f.max}" step="${f.step}">
+  </div>`;
+}
+
+function whitelistGroup() {
+  return `<div class="set-group">
+    <h3>Governor whitelist <span style="text-transform:none;color:var(--text-faint)">(never auto-throttled)</span></h3>
+    <div class="chips" id="wlChips"></div>
+    <div class="wl-add">
+      <input id="wlInput" placeholder="process name e.g. zoom" autocomplete="off">
+      <button class="btn ghost" id="wlAdd">Add</button>
+    </div>
+  </div>`;
+}
+
+function renderWhitelist() {
+  const chips = $("wlChips");
+  const list = State.config.governorWhitelist;
+  chips.innerHTML = list.length
+    ? list.map(n => `<span class="chip">${escapeHtml(n)}<button data-rm="${escapeHtml(n)}" title="remove">✕</button></span>`).join("")
+    : `<span style="color:var(--text-faint);font-size:12px">No exclusions. System-critical processes are always protected.</span>`;
+  chips.querySelectorAll("[data-rm]").forEach(b => b.addEventListener("click", () => {
+    State.config.governorWhitelist = State.config.governorWhitelist.filter(x => x !== b.dataset.rm);
+    renderWhitelist(); markDirty();
+  }));
+}
+
+function wireWhitelist() {
+  renderWhitelist();
+  const add = () => {
+    const inp = $("wlInput"); const v = inp.value.trim().toLowerCase().replace(/\.exe$/,"");
+    if (v && !State.config.governorWhitelist.includes(v)) { State.config.governorWhitelist.push(v); renderWhitelist(); markDirty(); }
+    inp.value = ""; inp.focus();
+  };
+  $("wlAdd").addEventListener("click", add);
+  $("wlInput").addEventListener("keydown", e => { if (e.key === "Enter") add(); });
+}
+
+function validateField(inp) {
+  const f = findField(inp.dataset.key);
+  if (inp.dataset.type === "bool") { markDirty(); return true; }
+  const v = Number(inp.value);
+  const ok = Number.isFinite(v) && (f.min == null || v >= f.min) && (f.max == null || v <= f.max);
+  inp.classList.toggle("invalid", !ok);
+  markDirty();
+  return ok;
+}
+function findField(key){ for (const g of SETTINGS_SCHEMA) for (const f of g.fields) if (f.key===key) return f; return {}; }
+function markDirty(){ $("saveState").textContent = "unsaved changes"; }
+
+function readSettingsForm() {
+  const draft = Object.assign({}, State.config);
+  let allValid = true;
+  document.querySelectorAll("#settingsBody input[data-key]").forEach(inp => {
+    const key = inp.dataset.key;
+    if (inp.dataset.type === "bool") { draft[key] = inp.checked; }
+    else { if (!validateField(inp)) allValid = false; draft[key] = Number(inp.value); }
+  });
+  return { draft, allValid };
+}
+
+async function saveSettings() {
+  const { draft, allValid } = readSettingsForm();
+  if (!allValid) { toast("Fix the highlighted fields first", "error"); return; }
+  State.config = sanitizeConfig(draft);
+  const res = await Bridge.saveConfig(State.config);
+  $("saveState").textContent = res === "OK" ? "saved" : res === "saved-locally" ? "saved locally (demo)" : ("save: " + res);
+  toast("Settings saved", "ok");
+  applyConfigEffects();
+  refresh();           // re-colour / re-scope immediately
+}
+
+function applyConfigEffects() {
+  // Restart polling at the new interval; reflect view + governor + notifications.
+  startPolling();
+  $("govToggle").checked = State.config.governorEnabled;
+  $("govWrap").classList.toggle("on", State.config.governorEnabled);
+  if (Bridge.mode === "demo") return;
+  if (State.config.notificationsEnabled && "Notification" in window && Notification.permission === "default") {
+    Notification.requestPermission();
+  }
+}
+
+function openSettings()  { buildSettings(); $("saveState").textContent = ""; $("scrim").classList.add("open"); $("drawer").classList.add("open"); $("drawer").setAttribute("aria-hidden","false"); }
+function closeSettings() { $("scrim").classList.remove("open"); $("drawer").classList.remove("open"); $("drawer").setAttribute("aria-hidden","true"); }
+
+/* ---------- POLLING + REFRESH ---------- */
+async function refresh() {
+  let snap;
+  try { snap = await Bridge.getSnapshot(); } catch { snap = null; }
+
+  if (snap && snap.timestamp) {
+    State.snapshot = snap;
+    State.lastGoodTs = new Date(snap.timestamp).getTime();
+    // sparkline history
+    if (snap.cpu && snap.cpu.usagePercent != null) {
+      State.cpuHistory.push(snap.cpu.usagePercent);
+      if (State.cpuHistory.length > 60) State.cpuHistory.shift();
+    }
+  }
+  if (!State.snapshot) return;
+
+  const ageMs = Date.now() - State.lastGoodTs;
+  renderHealth(State.snapshot);
+  renderStatus(State.snapshot, ageMs);
+  renderGrid();
+  runGovernor(State.snapshot);
+  if (ageMs < 10000) checkAlerts(State.snapshot);   // don't alert on stale data
+  else if (ageMs > 30000) maybeNotify("collector", "Collector stopped", "no data for " + (ageMs/1000|0) + "s");
+}
+
+function startPolling() {
+  if (State.pollTimer) clearInterval(State.pollTimer);
+  const interval = Math.max(2000, State.config.pollingIntervalMs);
+  State.pollTimer = setInterval(refresh, interval);
+}
+
+/* ---------- BOOT ---------- */
+async function boot() {
+  // 1. load config
+  const stored = await Bridge.getConfig();
+  State.config = sanitizeConfig(stored);
+  State.showAll = State.config.defaultView === "all";
+  updateViewToggle();
+  $("govToggle").checked = State.config.governorEnabled;
+  $("govWrap").classList.toggle("on", State.config.governorEnabled);
+
+  // 2. build chrome
+  buildHead();
+
+  // 3. wire toolbar
+  let searchTimer = null;
+  $("search").addEventListener("input", e => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { State.search = e.target.value; updateSearchHint(); renderGrid(); }, 200);
+  });
+  $("viewToggle").addEventListener("click", () => { State.showAll = !State.showAll; updateViewToggle(); renderGrid(); });
+  $("settingsBtn").addEventListener("click", openSettings);
+  $("closeSettings").addEventListener("click", closeSettings);
+  $("scrim").addEventListener("click", closeSettings);
+  $("saveSettings").addEventListener("click", saveSettings);
+  $("resetDefaults").addEventListener("click", async () => {
+    State.config = sanitizeConfig({}); buildSettings(); markDirty(); toast("Defaults restored — press Save to apply", "warn");
+  });
+  $("govToggle").addEventListener("change", e => {
+    State.config.governorEnabled = e.target.checked;
+    $("govWrap").classList.toggle("on", e.target.checked);
+    $("govCount").textContent = e.target.checked ? "watching" : "off";
+    Bridge.saveConfig(State.config);
+    toast(e.target.checked ? "Governor ON — high-CPU processes will be throttled" : "Governor OFF", e.target.checked ? "warn" : "ok");
+    refresh();
+  });
+
+  // 4. keyboard shortcuts
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape") { closeSettings(); return; }
+    if (e.target.tagName === "INPUT") return;
+    if (e.key === "/") { e.preventDefault(); $("search").focus(); }
+    else if (e.key.toLowerCase() === "s") openSettings();
+    else if (e.key.toLowerCase() === "a") { State.showAll = !State.showAll; updateViewToggle(); renderGrid(); }
+    else if (e.key.toLowerCase() === "g") $("govToggle").click();
+  });
+
+  // 5. notifications permission (live only)
+  if (State.config.notificationsEnabled && "Notification" in window && Notification.permission === "default" && Bridge.mode === "live") {
+    try { Notification.requestPermission(); } catch {}
+  }
+
+  // 6. first paint + poll
+  $("search").focus();
+  await refresh();
+  startPolling();
+
+  if (Bridge.mode === "demo") {
+    toast("Running on simulated data — connect the collector for live metrics", "warn");
+  }
+}
+
+function updateViewToggle() {
+  $("viewIcon").textContent = State.showAll ? "📋" : "🎯";
+  $("viewLabel").textContent = State.showAll ? "All" : "Scoped";
+  $("viewToggle").classList.toggle("active", State.showAll);
+}
+function updateSearchHint() {
+  $("searchHint").textContent = State.search ? "filter active" : "";
+}
+
+document.addEventListener("DOMContentLoaded", boot);
+</script>
+</body>
+</html>
